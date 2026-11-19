@@ -105,14 +105,14 @@ heal_local_libzip() {
         [ -e "$c" ] && { sys=$(readlink -f "$c"); break; }
     done
     [ -n "$sys" ] || return 0
-    nm -D "$sys" 2>/dev/null | grep -q zip_compression_method_supported || return 0  # system must be new
+    nm -D "$sys" 2>/dev/null | grep zip_compression_method_supported >/dev/null || return 0  # system must be new
 
     local d f real
     for d in /usr/local/lib64 /usr/local/lib; do
         f="$d/libzip.so.5"
         [ -e "$f" ] || continue
         real=$(readlink -f "$f")
-        if ! nm -D "$real" 2>/dev/null | grep -q zip_compression_method_supported; then
+        if ! nm -D "$real" 2>/dev/null | grep zip_compression_method_supported >/dev/null; then
             warn "Stale libzip shadow at $f (pre-1.7) — repointing to system $sys"
             mkdir -p /root/bh-libzip-backup
             [ -f "$real" ] && mv -f "$real" /root/bh-libzip-backup/ 2>/dev/null

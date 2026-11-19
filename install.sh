@@ -309,7 +309,7 @@ if [ "$REFRESH_IONCUBE_ONLY" -eq 1 ]; then
         major=$(basename "$fpm" | sed 's/^php-fpm//')
         # Skip rollback/failed/bak dirs
         case "$major" in (*.rollback.*|*.failed.*|*.bak.*|*.old.*) continue ;; esac
-        if systemctl list-unit-files 2>/dev/null | grep -q "php-fpm${major}.service"; then
+        if systemctl list-unit-files 2>/dev/null | grep "php-fpm${major}.service" >/dev/null; then  # not -q: SIGPIPE + pipefail
             if systemctl restart "php-fpm${major}" 2>/dev/null; then
                 ver=$("${fpm}/usr/bin/php" -v 2>/dev/null | head -1)
                 ok "  php-fpm${major} restarted  | ${ver:-?}"
@@ -378,6 +378,10 @@ for spec in "${SPECS[@]}"; do
     build_php "$(php_short "$major")" "$phpver"
     BUILT+=("$major:$phpver")
 done
+
+# The FPM builds above leave the shell inside a build dir they then delete;
+# tar -C (and configure) die with "Cannot getcwd" from there (fran01 2026-11-19).
+cd /root 2>/dev/null || cd /
 
 MAIN_FAILED=0
 if [ "$MAIN_PHP_WANTED" -eq 1 ]; then

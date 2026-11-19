@@ -275,7 +275,11 @@ atomic_swap() {
     [ -d "$STAGE_FPMDIR" ] || die "Staging dir missing: $STAGE_FPMDIR  (build did not complete)"
 
     # Stop service so the binaries aren't held by running processes during mv.
-    if systemctl list-unit-files 2>/dev/null | grep -q "${SVC}.service"; then
+    # grep >/dev/null, not grep -q: -q exits at the first match, systemctl then
+    # dies of SIGPIPE and pipefail turns the match into "no such unit" (fran01
+    # 2026-11-19: the stop was skipped, the old master kept running, the swap
+    # rolled back).
+    if systemctl list-unit-files 2>/dev/null | grep "${SVC}.service" >/dev/null; then
         log "Stopping ${SVC}"
         systemctl stop "$SVC" 2>/dev/null || true
     fi

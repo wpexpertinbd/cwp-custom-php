@@ -155,7 +155,7 @@ refresh_ioncube() {
         fi
 
         # Restart the matching FPM service if it exists
-        if systemctl list-unit-files 2>/dev/null | grep -q "php-fpm${major}.service"; then
+        if systemctl list-unit-files 2>/dev/null | grep "php-fpm${major}.service" >/dev/null; then  # not -q: SIGPIPE + pipefail
             systemctl restart "php-fpm${major}" \
                 && ok "  PHP ${dotver}: php-fpm${major} restarted" \
                 || warn "  PHP ${dotver}: php-fpm${major} restart failed"
@@ -202,14 +202,14 @@ defuse_chattr_immutable() {
     command -v chattr >/dev/null 2>&1 || return 0
 
     # Check if anything under $path has the immutable bit set
-    if lsattr -R -d "$path" 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
+    if lsattr -R -d "$path" 2>/dev/null | awk '{print $1}' | grep 'i' >/dev/null; then
         warn "Found chattr +i (immutable) on $path or files inside — removing so we can refresh."
         warn "(This protection is no longer needed — our --refresh-ioncube heals after every CWP rebuild)"
         # -R = recurse; -f = quiet on missing/symlink-skip
         chattr -R -f -i "$path" 2>/dev/null || true
 
         # Verify
-        if lsattr -R -d "$path" 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
+        if lsattr -R -d "$path" 2>/dev/null | awk '{print $1}' | grep 'i' >/dev/null; then
             warn "chattr -R -i did not fully clear immutable bits. May need manual: chattr -R -i $path"
         else
             ok "chattr +i removed from $path (recursive)"

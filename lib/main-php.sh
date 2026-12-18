@@ -65,9 +65,51 @@ su_php_snapshot() {
     local k n
     su_php_modules > "$1" || return 1
     [ -s "$1" ] || return 1
-    for k in $SU_INI_KEYS; do echo "${k}=$(su_php_ini "$k")"; done > "$2" || return 1
+    # Which php.ini the build reads, and whether any ini file sets upload_progress
+    # ("false" = not set anywhere, so the value is PHP's built-in default). Only
+    # language constructs, so disable_functions cannot blank them; an empty answer
+    # means the probe failed, and a failed probe fails the snapshot.
+    local li cu
+    li="$("$SU_PHP" -r '$f = php_ini_loaded_file(); echo $f === false ? "none" : "file:" . $f;' 2>/dev/null | tail -1)"
+    cu="$("$SU_PHP" -r '$v = get_cfg_var("session.upload_progress.enabled"); echo $v === false ? "false" : "set:" . $v;' 2>/dev/null | tail -1)"
+    case "$li" in none|file:?*) ;; *) return 1 ;; esac
+    case "$cu" in false|set:*) ;; *) return 1 ;; esac
+    {
+        for k in $SU_INI_KEYS; do echo "${k}=$(su_php_ini "$k")"; done
+        echo "loaded_ini=${li}"
+        echo "cfg_upload_progress=${cu}"
+    } > "$2" || return 1
     n="$(wc -l < "$2")"
-    [ "$n" -eq "$(echo $SU_INI_KEYS | wc -w)" ]
+    [ "$n" -eq "$(( $(echo $SU_INI_KEYS | wc -w) + 2 ))" ]
+}
+
+su_php_ini_value() {   # su_php_ini_value <snapshot file> <key>
+    awk -v k="$2" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$1"
+}
+
+# su_php_ini_changes <before> <after> — prints every setting that changed, except the
+# one change a patch release is known to make on purpose: PHP 8.2.37 / 8.3.38
+# (2026-12-17) switched the built-in default of session.upload_progress.enabled to
+# OFF (the RCE path of CVE-2026-109619). That On -> Off is accepted only when it IS
+# the default changing: same php.ini loaded, no ini file setting the key before or
+# after, and the new value explicitly Off. Anything else still fails the verification.
+su_php_ini_changes() {
+    local k b a out=""
+    for k in $SU_INI_KEYS loaded_ini; do
+        b="$(su_php_ini_value "$1" "$k")"; a="$(su_php_ini_value "$2" "$k")"
+        [ "$b" = "$a" ] && continue
+        if [ "$k" = "session.upload_progress.enabled" ] \
+           && [ "$(su_php_ini_value "$1" cfg_upload_progress)" = "false" ] \
+           && [ "$(su_php_ini_value "$2" cfg_upload_progress)" = "false" ]; then
+            case "${b}>${a}" in
+                On\>Off|1\>0)
+                    warn "${k}: ${b} -> ${a} (PHP's new built-in default, a security fix — accepted; a site that needs upload progress bars can switch it back on in its own php.ini)"
+                    continue ;;
+            esac
+        fi
+        out="${out}${k}: '${b}' -> '${a}'  "
+    done
+    printf '%s' "$out"
 }
 
 # Every vhost not served by PHP-FPM runs on a suPHP build (main or selector).
@@ -241,7 +283,7 @@ upgrade_suphp_build() {
     w="$(comm -13 "${snap}/warnings-before.txt" "${snap}/warnings-after.txt")"
     lost="$(comm -23 "${snap}/modules-before.txt" "${snap}/modules-after.txt" | tr '\n' ' ')"
     new="$(comm -13 "${snap}/modules-before.txt" "${snap}/modules-after.txt" | tr '\n' ' ')"
-    inidiff="$(diff "${snap}/ini-before.txt" "${snap}/ini-after.txt" | grep '^[<>]' | tr '\n' ' ' || true)"
+    inidiff="$(su_php_ini_changes "${snap}/ini-before.txt" "${snap}/ini-after.txt")"
     log "cli ${v:-?} | cgi ${c:-?} | lsphp ${l:-?} | new startup warnings [${w:-none}] | modules lost [${lost:-none}] new [${new:-none}] | ini changes [${inidiff:-none}]"
     if [ "$v" != "$target" ] || [ "$c" != "$target" ] || { [ "$had_lsphp" = 1 ] && [ "$l" != "$target" ]; } \
        || [ -n "$w" ] || [ -n "$lost" ] || [ -n "$inidiff" ]; then

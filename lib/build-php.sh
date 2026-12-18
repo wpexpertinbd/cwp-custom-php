@@ -18,6 +18,107 @@
 . "$(dirname "${BASH_SOURCE[0]}")/helpers.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/carry-config.sh"
 
+# ---- pcre2 guard -------------------------------------------------------------
+# CWP's pre-conf scripts rebuild pcre2 into /usr/local. The suPHP builds (main PHP
+# in /usr/local, PHP Selector /opt/alt/phpNN) load that library at run time through
+# their RPATH, so a pcre2 built without JIT kills them with "Unable to start pcre
+# module" (s1.procobro, 2026-12-17: selector 8.2 down until pcre2 was rebuilt).
+# Record which suPHP builds run regex before the pre-conf; if one stops, put the
+# previous /usr/local pcre2 files back.
+pcre2_files() {
+    local f
+    for f in /usr/local/lib/libpcre2* /usr/local/lib/pkgconfig/libpcre2* \
+             /usr/local/include/pcre2.h /usr/local/include/pcre2posix.h \
+             /usr/local/bin/pcre2-config /usr/local/bin/pcre2grep /usr/local/bin/pcre2test; do
+        if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\n' "$f"; fi
+    done
+}
+
+suphp_regex_ok() {   # prints every suPHP php binary that starts and runs preg_match
+    local b
+    for b in /usr/local/bin/php /opt/alt/php[0-9][0-9]/usr/bin/php; do
+        [ -x "$b" ] || continue
+        if "$b" -n -r 'exit(preg_match("/a+/", "baa") === 1 ? 0 : 1);' >/dev/null 2>&1; then
+            printf '%s\n' "$b" || return 1          # a failed write must not look like "not working"
+        fi
+    done
+    return 0
+}
+
+pcre2_guard_begin() {   # <backup dir>
+    local d="$1" files=()
+    mkdir -p "$d"
+    suphp_regex_ok > "${d}/regex-ok-before.txt" \
+        || die "could not write ${d}/regex-ok-before.txt (disk full?) — nothing was changed"
+    pcre2_files > "${d}/pcre2-files-before.txt" \
+        || die "could not write ${d}/pcre2-files-before.txt (disk full?) — nothing was changed"
+    mapfile -t files < "${d}/pcre2-files-before.txt"
+    if [ "${#files[@]}" -gt 0 ]; then
+        tar -czPf "${d}/pcre2.tgz" "${files[@]}" \
+            || die "could not back up the /usr/local pcre2 files to ${d} — nothing was changed"
+    fi
+    log "pcre2 guard: $(wc -l < "${d}/regex-ok-before.txt") suPHP build(s) run regex now; /usr/local pcre2 saved in ${d}"
+}
+
+pcre2_jit_state() {
+    local s=""
+    if [ -x /usr/local/bin/pcre2test ]; then
+        s="$(/usr/local/bin/pcre2test -C 2>/dev/null | grep -m1 -i 'just-in-time' | sed 's/^[[:space:]]*//' || true)"
+    fi
+    printf '%s' "${s:-pcre2 JIT state unknown}"
+}
+
+pcre2_regex_lost() {   # <backup dir> — suPHP builds that ran regex before but not now
+    local d="$1"
+    # An unreadable baseline must FAIL, never compare as "nothing was working before".
+    [ -f "${d}/regex-ok-before.txt" ] && [ -r "${d}/regex-ok-before.txt" ] || return 1
+    suphp_regex_ok > "${d}/regex-ok-after.txt" || return 1
+    sort "${d}/regex-ok-before.txt" > "${d}/regex-ok-before.sorted" || return 1
+    sort "${d}/regex-ok-after.txt"  > "${d}/regex-ok-after.sorted"  || return 1
+    comm -23 "${d}/regex-ok-before.sorted" "${d}/regex-ok-after.sorted" | tr '\n' ' '
+}
+
+pcre2_guard_end() {   # <backup dir> <what ran>
+    local d="$1" what="$2" lost f
+    lost="$(pcre2_regex_lost "$d")" \
+        || die "pcre2 guard: could not compare regex results in ${d} (disk full?) — check by hand: /opt/alt/phpNN/usr/bin/php -v"
+    if [ -z "$lost" ]; then
+        ok "pcre2 guard: every suPHP build still runs regex after ${what} ($(pcre2_jit_state))"
+        return 0
+    fi
+    warn "pcre2 guard: ${what} broke regex in: ${lost}"
+    warn "pcre2 guard: $(pcre2_jit_state) — putting the previous /usr/local pcre2 back"
+    # 1) Archive the new files first. Nothing in /usr/local is touched unless this worked.
+    local now=()
+    mapfile -t now < <(pcre2_files)
+    if [ "${#now[@]}" -gt 0 ]; then
+        tar -czPf "${d}/replaced.tgz" "${now[@]}" \
+            || die "pcre2 guard: could not save the new pcre2 files to ${d} (disk full?) — nothing was changed; restore by hand: tar -xzPf ${d}/pcre2.tgz && ldconfig"
+    fi
+    # 2) Put the previous files back over them (same names are overwritten in place).
+    if [ -f "${d}/pcre2.tgz" ]; then
+        tar -xzPf "${d}/pcre2.tgz" \
+            || die "pcre2 guard: restore failed — run by hand: tar -xzPf ${d}/pcre2.tgz && ldconfig (new files: ${d}/replaced.tgz)"
+    fi
+    # 3) Files the pre-conf ADDED (not there before) shadow the old ones: remove only
+    #    those, by exact name; each one is in replaced.tgz.
+    [ -f "${d}/pcre2-files-before.txt" ] && [ -r "${d}/pcre2-files-before.txt" ] \
+        || die "pcre2 guard: ${d}/pcre2-files-before.txt is unreadable — not removing anything; new files: ${d}/replaced.tgz"
+    local rc
+    for f in "${now[@]}"; do
+        rc=0; grep -qxF -- "$f" "${d}/pcre2-files-before.txt" || rc=$?
+        case "$rc" in
+            0) ;;                                   # was there before: restored above
+            1) rm -f -- "$f" || die "pcre2 guard: could not remove the new file $f" ;;
+            *) die "pcre2 guard: could not read ${d}/pcre2-files-before.txt — not removing anything; new files: ${d}/replaced.tgz" ;;
+        esac
+    done
+    ldconfig
+    lost="$(pcre2_regex_lost "$d")" || die "pcre2 guard: could not re-check regex after the restore"
+    [ -z "$lost" ] || die "pcre2 guard: still broken after the restore: ${lost}. Previous files: ${d}/pcre2.tgz, new files: ${d}/replaced.tgz"
+    ok "pcre2 guard: previous pcre2 restored — every suPHP build runs regex again (new files saved in ${d}/replaced.tgz)"
+}
+
 build_php() {
     local PHPMAJOR="${1:?PHPMAJOR required}"   # 83 / 84 / 85
     local PHPVER="${2:?PHPVER required}"       # 8.4.21
@@ -59,9 +160,12 @@ build_php() {
 
     # ---- CWP pre-conf (pcre2, libavif, ldap, etc.) ----
     if [ -e "${CONFBASE}/php${PHPMAJOR}_pre.conf" ]; then
+        local pcre_bk; pcre_bk="$(backup_root)/pcre2-before-php${PHPMAJOR}"
+        pcre2_guard_begin "$pcre_bk"
         log "Running php${PHPMAJOR}_pre.conf"
         bash "${CONFBASE}/php${PHPMAJOR}_pre.conf" \
             || warn "php${PHPMAJOR}_pre.conf returned non-zero (non-fatal, continuing)"
+        pcre2_guard_end "$pcre_bk" "php${PHPMAJOR}_pre.conf"
     fi
 
     # ---- Resolve + download PHP source ----
